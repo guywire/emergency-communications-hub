@@ -281,3 +281,21 @@ def test_intercom_key_dials_echs_intercom_code_on_a_working_line():
     assert "linekey.7.value" not in want                                            # not a local extension
     want, _ = plan_settings(cfg, _books(), ECH, {**OPTS, "intercom_code": ""})
     assert "linekey.5.value" not in want
+
+
+def test_every_connected_phone_gets_an_intercom_key_to_the_others():
+    cfg = parse_cfg(EXPORT + "account.3.user_name = 101\nlinekey.1.type = 15\n"
+                             "linekey.2.type = 14\nlinekey.2.value = 103\nlinekey.2.line = 3\n")
+    want, notes = plan_settings(cfg, _books(), ECH, {**OPTS, "intercom_targets": ["101", "102", "103", "201"]})
+    # 101 is this phone, 103 already has a key (repointed), 201 isn't a local extension
+    assert want["linekey.2.value"] == "*80103"
+    assert {k: v for k, v in want.items() if k.startswith("linekey.3.")} == \
+        {"linekey.3.type": "14", "linekey.3.value": "*80102", "linekey.3.line": "3", "linekey.3.label": "Intercom 102"}
+    assert not any(v in ("*80101", "*80201") for v in want.values())
+
+
+def test_wallpaper_for_every_phone():
+    want, _ = plan_settings(parse_cfg(EXPORT), _books(), ECH, {**OPTS, "wallpaper": "station.jpg"})
+    assert want["phone_setting.backgrounds"] == "Config:station.jpg"
+    want, _ = plan_settings(parse_cfg(EXPORT), _books(), ECH, {**OPTS, "wallpaper": "Resource:03.jpg"})
+    assert want["phone_setting.backgrounds"] == "Resource:03.jpg"

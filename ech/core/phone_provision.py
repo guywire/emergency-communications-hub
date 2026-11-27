@@ -37,6 +37,8 @@ Config (config.yaml, live only: holds the phone's admin password):
     flash_time: 3600         # directory refresh interval pushed to phones
     voicemail_code: "*98"
     show_browser: true       # un-hide the phone's built-in Browser app
+    wallpaper: name.jpg      # wallpaper for every phone (upload it to each phone first)
+    intercom_exclude: [...]  # extensions that get no Intercom key (e.g. a guest phone)
 
   Per phone, optional: web: android | classic (default: detected), and
   http_host: the ECH address the phone's menu keys and phonebooks use
@@ -178,6 +180,13 @@ def plan_settings(cfg: dict[str, str], phonebooks: list[dict], ech_hosts: set[st
         if opts.get("cid_source", True):
             want[f"account.{i}.cid_source"] = "6"
 
+    used_keys = {int(m.group(1)) for k in cfg for m in [re.fullmatch(r"linekey\.(\d+)\.(type|label|value)", k)]
+                 if m and not _free_key(cfg, int(m.group(1)))}
+    taken: set[int] = set()
+
+    def free_slot():
+        return next((i for i in range(1, 30) if i not in used_keys and i not in taken), None)
+
     # Line keys opening XML Browser pages (key type 27): the ECH menu, plus the
     # AllStar and M17 panels. Each reuses its own key if the phone already has
     # one (matched by page name), else takes the first free key.
@@ -187,16 +196,13 @@ def plan_settings(cfg: dict[str, str], phonebooks: list[dict], ech_hosts: set[st
             pages.append(("AllStar", "allstar.xml"))
         if opts.get("m17_key", True):
             pages.append(("M17", "m17.xml"))
-        used_keys = {int(m.group(1)) for k in cfg for m in [re.fullmatch(r"linekey\.(\d+)\.(type|label|value)", k)]
-                     if m and not _free_key(cfg, int(m.group(1)))}
-        taken: set[int] = set()
         for label, page in pages:
             url = f"{base}/yealink/{opts['xml_key']}/{page}"
             mine = next((int(m.group(1)) for k, v in cfg.items()
                          for m in [re.fullmatch(r"linekey\.(\d+)\.value", k)]
                          if m and "/yealink/" in v and v.endswith("/" + page)
                          and cfg.get(f"linekey.{m.group(1)}.type") == "27"), None)
-            slot = mine or next((i for i in range(1, 30) if i not in used_keys and i not in taken), None)
+            slot = mine or free_slot()
             if not slot:
                 notes.append(f"no free line key for {label}")
                 continue
@@ -208,8 +214,11 @@ def plan_settings(cfg: dict[str, str], phonebooks: list[dict], ech_hosts: set[st
 
     # Intercom keys (type 14) to a local extension: dial ECH's intercom code
     # (*80 + extension, which adds the auto-answer headers Asterisk would
-    # otherwise drop) on the ECH line.
+    # otherwise drop) on the ECH line. Plus one key per other phone that is
+    # connected (opts["intercom_targets"]), so every desk phone can call every
+    # other one hands-free.
     code = str(opts.get("intercom_code", "*80") or "")
+    has_key: set[str] = set()
     if code:
         for k, v in list(cfg.items()):
             m = re.fullmatch(r"linekey\.(\d+)\.type", k)
@@ -223,7 +232,26 @@ def plan_settings(cfg: dict[str, str], phonebooks: list[dict], ech_hosts: set[st
             want[f"linekey.{n}.value"] = code + ext
             if cfg.get(f"account.{cfg.get(f'linekey.{n}.line', '')}.enable") != "1":
                 want[f"linekey.{n}.line"] = str(accts[0][0])
+            has_key.add(ext)
             notes.append(f"intercom key {n} -> {ext} (dials {code}{ext}, auto-answers)")
+        own = {cfg.get(f"account.{i}.user_name", "") for i, _ in accts}
+        for ext in sorted({str(e) for e in opts.get("intercom_targets") or []}):
+            if ext in own or ext in has_key or not re.fullmatch(r"1\d\d", ext):
+                continue
+            slot = free_slot()
+            if not slot:
+                notes.append(f"no free line key for intercom to {ext}")
+                continue
+            taken.add(slot)
+            want.update({f"linekey.{slot}.type": "14", f"linekey.{slot}.value": code + ext,
+                         f"linekey.{slot}.line": str(accts[0][0]), f"linekey.{slot}.label": f"Intercom {ext}"})
+            notes.append(f"intercom to {ext} on line key {slot}")
+
+    # The same wallpaper on every phone: a picture uploaded to the phone
+    # (Settings > Desk phones > file upload), by file name.
+    wp = str(opts.get("wallpaper") or "").strip()
+    if wp:
+        want["phone_setting.backgrounds"] = wp if ":" in wp else "Config:" + wp
 
     if opts.get("show_browser", True):
         hidden = [a for a in (cfg.get("app.hide.icon") or "").split("/") if a]
@@ -518,6 +546,20 @@ class YealinkClassicPhone:
         res = self._res(r.text).get("result")
         if r.status_code != 200 or res in (None, False, "false", "failed", "large", "noparam"):
             raise PhoneError(f"phone refused the cfg import ({res if res is not None else r.status_code})")
+
+    async def upload_resource(self, kind: str, filename: str, blob: bytes):
+        """Wallpaper / screensaver image / ringtone onto the phone (Settings >
+        Preference's upload buttons). It then shows up in the phone's own list."""
+        if kind not in RESOURCE_KINDS:
+            raise PhoneError(f"unsupported file kind {kind}")
+        sid = self._c.cookies.get("JSESSIONID") or ""
+        maxlen = rsa_hex(f"{sid};{'8MB' if kind == 'ringtone' else '5MB'}", *self._rsa)
+        ctype = "audio/wav" if kind == "ringtone" else ("image/png" if filename.lower().endswith(".png") else "image/jpeg")
+        r = await self._c.post(f"/servlet?m=mod_res&p=upload&type={kind}&maxlength={maxlen}",
+                               files={"UploadName": (filename, blob, ctype)}, timeout=120)
+        res = self._res(r.text).get("result")
+        if r.status_code != 200 or res in (None, False, "false", "failed", "large", "noparam"):
+            raise PhoneError(f"phone refused the upload ({res if res is not None else r.status_code})")
 
     async def phonebooks(self) -> list[dict]:
         """The remote phonebook slots (the cfg export leaves them out)."""

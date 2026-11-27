@@ -8,6 +8,13 @@ notes) lives in `ECH_REQUIREMENTS_AND_PROGRESS.md`; `git log` has the
 complete commit history. This file is the user-facing summary, starting
 from v1.0.0-rc198 — earlier history predates this file.
 
+## v1.1.163 (2026-11-27)
+
+- Every connected desk phone gets an Intercom key to each other connected local phone (*80<ext>,
+  auto-answer), on a free key and the ECH line (pbx_phones.intercom_exclude skips e.g. a guest extension).
+- Wallpaper / screensaver / ringtone uploads work on classic Yealinks (T46S) too, and
+  pbx_phones.wallpaper sets the same wallpaper on every phone.
+
 ## v1.1.162 (2026-11-27)
 
 - Intercom: dial *80 + a local extension (101-110) and that phone auto-answers on speaker (PBX dialplan

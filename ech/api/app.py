@@ -5459,6 +5459,15 @@ def create_app(router, db, anomaly_engine=None, wx_service=None, aq_service=None
             bdir = Path("phone_backups")
         m = PhoneManager(cfg, hosts, bdir)
         m.last = _phone_last
+        # Intercom keys go to every other connected local phone (not the
+        # ones listed in pbx_phones.intercom_exclude, e.g. a guest extension).
+        try:
+            pbx = _find_pbx_adapter()
+            skip = {str(x) for x in (pc.get("intercom_exclude") or [])}
+            m.opts["intercom_targets"] = [e["extension"] for e in (pbx.list_endpoint_status() if pbx else [])
+                                          if e.get("online") and e["extension"] not in skip]
+        except Exception:
+            m.opts["intercom_targets"] = []
         if _xml_key_cache.get("k"):
             m.opts["xml_key"] = _xml_key_cache["k"]
         return m
