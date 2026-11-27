@@ -8,6 +8,20 @@ notes) lives in `ECH_REQUIREMENTS_AND_PROGRESS.md`; `git log` has the
 complete commit history. This file is the user-facing summary, starting
 from v1.0.0-rc198 — earlier history predates this file.
 
+## v1.1.160 (2026-11-27)
+
+- Classic Yealinks: Check/Push read the remote phonebooks from the phone's Remote Phonebook page
+  (its cfg export leaves them out, so every push re-sent them and restarted the phone).
+
+## v1.1.159 (2026-11-27)
+
+- Desk-phone Push now works with classic Yealinks (T4x such as a T46S), not only the Android ones:
+  ECH logs into their web UI the way it does, backs up the config, and imports only its own keys.
+  Detected per phone; their local directory is left alone (they use the remote phonebooks).
+- A phone on the mesh gets ECH's mesh address in its menu keys and phonebooks.
+- The generic .cfg download refuses a server that isn't an address (an extension number such as
+  102 produced menu keys pointing at http://102:8766, which no phone can reach).
+
 ## v1.1.158 (2026-11-25)
 
 - MeshPhone check-in reports every mesh trunk to a directory PBX, not only those the directory already lists

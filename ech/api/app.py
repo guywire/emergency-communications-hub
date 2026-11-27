@@ -5481,11 +5481,14 @@ def create_app(router, db, anomaly_engine=None, wx_service=None, aq_service=None
     @app.get("/api/phones/generic.cfg")
     async def phones_generic_cfg(server: str = "", account: int = 1):
         """ECH phone settings as a .cfg to import by hand (phones ECH can't log into, e.g. a T45)."""
-        from ech.core.phone_provision import generic_cfg
+        from ech.core.phone_provision import generic_cfg, valid_server
         m = await _phone_manager_ready()
         server = server or next(iter(sorted(m.ech_hosts)), "")
-        if not re.fullmatch(r"[0-9A-Za-z.\-:]{1,64}", server or "") or not 1 <= account <= 16:
-            raise HTTPException(status_code=400, detail="bad server or account")
+        if not valid_server(server):
+            raise HTTPException(status_code=400, detail=f"'{server[:20]}' is not an address: give ECH's IP address "
+                                                        "as the phone reaches it (e.g. its mesh 10.x address), not an extension")
+        if not 1 <= account <= 16:
+            raise HTTPException(status_code=400, detail="line must be 1-16")
         return PlainTextResponse(generic_cfg(server, account, m.opts),
                                  headers={"Content-Disposition": 'attachment; filename="ech-phone.cfg"'})
 

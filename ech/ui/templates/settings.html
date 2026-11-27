@@ -919,9 +919,10 @@ textarea{resize:vertical;min-height:120px;font-size:11px}
           <label style="font-size:10px;color:var(--dim)"><input type="checkbox" id="phones-force"> re-send even if up to date</label>
         </div>
         <div style="font-size:10px;color:var(--dim);margin-top:6px">
-          Other Yealinks (T4x such as a T45, T5x): Push needs the Android phones' web API, so for these download the
-          settings and import them on the phone (Settings &gt; Configuration &gt; Import CFG):
-          ECH address the phone uses <input id="gcfg-server" placeholder="auto" style="width:110px;font-size:10px">
+          Push works with Android Yealinks (T5x/T6x) and classic ones (T4x such as a T46S) listed under
+          pbx_phones in config.yaml. For any other phone, download the settings and import them on the phone
+          (Settings &gt; Configuration &gt; Import CFG):
+          ECH IP address the phone uses (not an extension) <input id="gcfg-server" placeholder="auto" style="width:110px;font-size:10px">
           line <input id="gcfg-acct" type="number" min="1" max="16" value="1" style="width:40px;font-size:10px">
           <button class="btn btn-blue" style="padding:2px 7px;font-size:10px" onclick="phonesGenericCfg()">⬇ Download .cfg</button>
         </div>

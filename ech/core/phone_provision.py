@@ -16,6 +16,11 @@ phone (Verizon One Talk) is re-provisioned weekly from the carrier's server,
 and pointing it at ECH would cut that off. Settings imported through the web
 UI are kept across that re-provisioning (static.auto_provision.custom.protect).
 
+Classic Yealinks (T4x/T5x, e.g. a T46S) have no JSON API: their web UI logs
+in with an AES-encrypted password whose key is RSA-wrapped and tied to the
+session cookie. YealinkClassicPhone does the same, then uses the UI's own
+"Export/Import CFG" calls. ECH picks the right one per phone on its own.
+
 Importing a cfg makes the phone restart (~40 s). Directory *contents* never
 need a push: the phone re-reads /phonebook.xml on its own, at least every
 features.remote_phonebook.flash_time seconds.
@@ -32,9 +37,16 @@ Config (config.yaml, live only: holds the phone's admin password):
     flash_time: 3600         # directory refresh interval pushed to phones
     voicemail_code: "*98"
     show_browser: true       # un-hide the phone's built-in Browser app
+
+  Per phone, optional: web: android | classic (default: detected), and
+  http_host: the ECH address the phone's menu keys and phonebooks use
+  (default: ECH's mesh address for a phone on the mesh, else its ECH line's).
 """
 from __future__ import annotations
 
+import base64
+import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -62,6 +74,10 @@ RESOURCE_KINDS = {
 
 def rsa_encrypt(message: str, n_hex: str, e_hex: str) -> str:
     """PKCS#1 v1.5 RSA, hex out: what the phone's login page does (jsbn)."""
+    return _ENC_PREFIX + rsa_hex(message, n_hex, e_hex)
+
+
+def rsa_hex(message: str, n_hex: str, e_hex: str) -> str:
     n, e = int(n_hex, 16), int(e_hex, 16)
     k = (n.bit_length() + 7) // 8
     m = message.encode()
@@ -75,7 +91,21 @@ def rsa_encrypt(message: str, n_hex: str, e_hex: str) -> str:
     em = b"\x00\x02" + bytes(pad) + b"\x00" + m
     c = pow(int.from_bytes(em, "big"), e, n)
     h = format(c, "x")
-    return _ENC_PREFIX + ("0" + h if len(h) % 2 else h)
+    return "0" + h if len(h) % 2 else h
+
+
+def classic_encrypt(text: str, key_hex: str, iv_hex: str) -> str:
+    """AES-128-CBC, zero padding, base64: the classic web UI's YLForm.Encrypt."""
+    raw = text.encode()
+    raw += b"\0" * (-len(raw) % 16)
+    try:
+        from Crypto.Cipher import AES
+        ct = AES.new(bytes.fromhex(key_hex), AES.MODE_CBC, bytes.fromhex(iv_hex)).encrypt(raw)
+    except ImportError:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        enc = Cipher(algorithms.AES(bytes.fromhex(key_hex)), modes.CBC(bytes.fromhex(iv_hex))).encryptor()
+        ct = enc.update(raw) + enc.finalize()
+    return base64.b64encode(ct).decode()
 
 
 def parse_cfg(text: str) -> dict[str, str]:
@@ -113,7 +143,7 @@ def plan_settings(cfg: dict[str, str], phonebooks: list[dict], ech_hosts: set[st
     if not accts:
         notes.append("no enabled line on this phone registers to ECH; directory not set")
         return want, notes
-    host = accts[0][1]
+    host = opts.get("link_host") or accts[0][1]
     base = f"http://{host}:{int(opts.get('http_port') or 8766)}"
     notes.append("ECH line(s): " + ", ".join(f"account {i} ({cfg.get(f'account.{i}.label') or cfg.get(f'account.{i}.user_name', '?')})" for i, _ in accts))
 
@@ -183,6 +213,15 @@ def plan_settings(cfg: dict[str, str], phonebooks: list[dict], ech_hosts: set[st
     return want, notes
 
 
+def valid_server(server: str) -> bool:
+    """An IP address or a host name (a bare number such as an extension isn't)."""
+    try:
+        ipaddress.ip_address(server)
+        return True
+    except ValueError:
+        return bool(re.fullmatch(r"(?=.*[A-Za-z])[0-9A-Za-z.\-]{1,64}", server or ""))
+
+
 def generic_cfg(server: str, account: int, opts: dict[str, Any]) -> str:
     """ECH's settings as a .cfg for a phone ECH can't log into (Yealink T4x/T5x
     classic web UI, not the Android JSON API): import it by hand under
@@ -203,6 +242,15 @@ def render_cfg(settings: dict[str, str]) -> str:
 
 
 MAX_LOCAL_CONTACTS = 1000      # Yealink local directory limit
+_MESH = ipaddress.ip_network("10.0.0.0/8")
+_WEB_KIND: dict[str, str] = {}   # phone host -> "android" | "classic", once detected
+
+
+def _is_ipv4(h: str) -> bool:
+    try:
+        return ipaddress.ip_address(h).version == 4
+    except ValueError:
+        return False
 
 
 def render_contacts_xml(groups: list[tuple[str, list[tuple[str, str]]]]) -> tuple[str, int]:
@@ -379,6 +427,119 @@ class YealinkPhone:
             return {}
 
 
+class YealinkClassicPhone:
+    """One login session to a classic Yealink web UI (T4x/T5x, e.g. T46S)."""
+
+    supports_contacts = False
+
+    def __init__(self, host: str, username: str, password: str, timeout: float = 20.0):
+        self.host, self.username, self.password = host, username, password
+        self._c = httpx.AsyncClient(base_url=f"http://{host}", verify=False, timeout=timeout)
+        self._rsa: tuple[str, str] = ("", "")
+        self.info: dict[str, Any] = {}
+
+    async def __aenter__(self):
+        await self.login()
+        return self
+
+    async def __aexit__(self, *exc):
+        try:
+            await self._c.get("/servlet?m=mod_listener&p=login&q=logout")
+        except Exception:
+            pass
+        await self._c.aclose()
+
+    @staticmethod
+    def _res(text: str) -> dict:
+        m = re.search(r'id="_RES_INFO_"[^>]*>(.*?)</', text or "", re.S)
+        try:
+            return json.loads(m.group(1)) if m else {}
+        except ValueError:
+            return {}
+
+    async def login(self):
+        try:
+            r = await self._c.get("/servlet?m=mod_listener&p=login&q=loginForm&jumpto=status")
+        except httpx.HTTPError as e:
+            raise PhoneError(f"phone not reachable: {e.__class__.__name__}")
+        n = re.search(r'g_rsa_n\s*=\s*"([0-9A-Fa-f]+)"', r.text)
+        e = re.search(r'g_rsa_e\s*=\s*"([0-9A-Fa-f]+)"', r.text)
+        sid = self._c.cookies.get("JSESSIONID")
+        if not n or not e or not sid:
+            raise PhoneError("phone did not offer a login key (not a classic Yealink web UI?)")
+        self._rsa = (n.group(1), e.group(1))
+        key, iv = hashlib.md5(secrets.token_bytes(16)).hexdigest(), hashlib.md5(secrets.token_bytes(16)).hexdigest()
+        pwd = classic_encrypt(f"0.{secrets.randbelow(10 ** 16)};{sid};{self.password}", key, iv)
+        r = await self._c.post("/servlet?m=mod_listener&p=login&q=login",
+                               data={"username": self.username, "pwd": pwd,
+                                     "rsakey": rsa_hex(key, *self._rsa), "rsaiv": rsa_hex(iv, *self._rsa)})
+        st = self._res(r.text).get("authstatus")
+        if st != "done":
+            raise PhoneError(f"phone login refused ({st or r.status_code})")
+        status = (await self._c.get("/servlet?m=mod_data&p=status&q=load")).text
+        mac = re.search(r"\b([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})\b", status)
+        mt = re.search(r'g_phonetype\s*=\s*"([^"]*)"', status)
+        fw = re.search(r'g_strFirmware\s*=\s*"([^"]*)"', status)
+        self.info = {"model": "SIP-" + mt.group(1) if mt else "", "firmware": fw.group(1) if fw else "",
+                     "mac": mac.group(1) if mac else ""}
+
+    async def export_cfg(self, kind: str = "all") -> str:
+        r = await self._c.get(f"/servlet?m=mod_configfile&q=exportcfgconfig&type={kind}")
+        text = r.text
+        if r.status_code != 200 or "<html" in text[:300].lower() or "=" not in text:
+            raise PhoneError(f"config export failed: HTTP {r.status_code}")
+        return text
+
+    async def import_cfg(self, text: str):
+        sid = self._c.cookies.get("JSESSIONID") or ""
+        maxlen = rsa_hex(f"{sid};5MB", *self._rsa)
+        r = await self._c.post(f"/servlet?m=mod_res&p=upload&type=localcfg&maxlength={maxlen}",
+                               files={"UploadName": ("ech.cfg", text.encode(), "application/octet-stream")},
+                               timeout=60)
+        res = self._res(r.text).get("result")
+        if r.status_code != 200 or res in (None, False, "false", "failed", "large", "noparam"):
+            raise PhoneError(f"phone refused the cfg import ({res if res is not None else r.status_code})")
+
+    async def phonebooks(self) -> list[dict]:
+        """The remote phonebook slots (the cfg export leaves them out)."""
+        try:
+            r = await self._c.get("/servlet?m=mod_data&p=contacts-remote&q=load")
+            return parse_classic_phonebooks(r.text)
+        except httpx.HTTPError:
+            return []
+
+    async def account_status(self) -> dict:
+        return {}
+
+
+def parse_classic_phonebooks(page: str) -> list[dict]:
+    """[{"id", "name", "url"}] (ids from 1) from the classic Remote Phonebook
+    page, which embeds them as JSON {"0": {"name", "url"}, ...} in a JS string."""
+    for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', page or ""):
+        if "url" not in m.group(1):
+            continue
+        try:
+            d = json.loads(json.loads('"' + m.group(1) + '"'))
+        except ValueError:
+            continue
+        if isinstance(d, dict) and d and all(str(k).isdigit() and isinstance(v, dict) for k, v in d.items()):
+            return [{"id": str(int(k) + 1), "name": v.get("name") or "", "url": v.get("url") or ""}
+                    for k, v in sorted(d.items(), key=lambda kv: int(kv[0]))]
+    return []
+
+
+async def detect_web(host: str) -> str:
+    """'classic' when the phone serves the classic web UI's login page, else 'android'."""
+    try:
+        async with httpx.AsyncClient(verify=False, timeout=8) as c:
+            r = await c.get(f"http://{host}/servlet?m=mod_listener&p=login&q=loginForm")
+            if "g_rsa_n" in r.text:
+                return "classic"
+    except httpx.HTTPError:
+        pass
+    return "android"
+
+
 class PhoneManager:
     """The configured phones, plus the last result for each (for the Settings page)."""
 
@@ -402,10 +563,26 @@ class PhoneManager:
             raise PhoneError(f"unknown phone {host}")
         return ph
 
-    def _client(self, p: dict) -> YealinkPhone:
+    async def _client(self, p: dict):
         if not p.get("password"):
             raise PhoneError("no admin password set for this phone in config.yaml")
-        return YealinkPhone(p["host"], p.get("username") or "admin", str(p["password"]))
+        web = str(p.get("web") or "").lower() or _WEB_KIND.get(p["host"]) or await detect_web(p["host"])
+        _WEB_KIND[p["host"]] = web
+        cls = YealinkClassicPhone if web == "classic" else YealinkPhone
+        return cls(p["host"], p.get("username") or "admin", str(p["password"]))
+
+    def _link_host(self, p: dict) -> str | None:
+        """The ECH address a phone's menu keys and phonebooks should use: the
+        phone's own http_host, else for a phone on the mesh ECH's mesh address."""
+        if p.get("http_host"):
+            return str(p["http_host"])
+        try:
+            if ipaddress.ip_address(p["host"]) in _MESH:
+                return next((h for h in sorted(self.ech_hosts)
+                             if _is_ipv4(h) and ipaddress.ip_address(h) in _MESH), None)
+        except ValueError:
+            pass
+        return None
 
     def _backup(self, mac: str, host: str, text: str) -> str:
         self.backup_dir.mkdir(parents=True, exist_ok=True)
@@ -423,11 +600,11 @@ class PhoneManager:
 
     async def inspect(self, p: dict) -> dict:
         """Pull the phone's config and work out what a push would change."""
-        async with self._client(p) as ph:
+        async with await self._client(p) as ph:
             text = await ph.export_cfg("all")
             cfg = parse_cfg(text)
             books = await ph.phonebooks()
-            want, notes = plan_settings(cfg, books, self.ech_hosts, self.opts)
+            want, notes = plan_settings(cfg, books, self.ech_hosts, {**self.opts, "link_host": self._link_host(p)})
             changes = {k: v for k, v in want.items() if cfg.get(k, "") != v}
             # remote phonebook values may be missing from the export; trust the list API
             for b in books:
@@ -436,7 +613,7 @@ class PhoneManager:
                    want.get(f"remote_phonebook.data.{i}.name") == b.get("name"):
                     changes.pop(f"remote_phonebook.data.{i}.url", None)
                     changes.pop(f"remote_phonebook.data.{i}.name", None)
-            return {"info": ph.info, "text": text, "cfg": cfg, "want": want, "changes": changes,
+            return {"info": ph.info, "contacts_ok": getattr(ph, "supports_contacts", True), "text": text, "cfg": cfg, "want": want, "changes": changes,
                     "notes": notes, "phonebooks": [b for b in books if b.get("url")],
                     "accounts": await ph.account_status()}
 
@@ -458,7 +635,7 @@ class PhoneManager:
         xml, n = render_contacts_xml(contacts)
         if not n:
             return "directory: nothing to load"
-        async with self._client(p) as ph:
+        async with await self._client(p) as ph:
             old = await ph.local_contacts()
             self._backup((mac or p["host"]) + "-contacts", p["host"], json.dumps(old, indent=1))
             await ph.import_contacts(xml)
@@ -474,7 +651,9 @@ class PhoneManager:
                 backup = self._backup(r["info"].get("mac", ""), p["host"], r["text"])
                 send = r["want"] if force else r["changes"]
                 notes = list(r["notes"])
-                if contacts:
+                if contacts and not r["contacts_ok"]:
+                    notes.append("local directory: not loaded on this model (it uses the remote phonebooks)")
+                elif contacts:
                     try:
                         notes.append(await self._push_contacts(p, r["info"].get("mac", ""), contacts))
                     except Exception as e:
@@ -483,7 +662,7 @@ class PhoneManager:
                     res = {"ok": True, "host": p["host"], **r["info"], "changed": {}, "backup": backup,
                            "notes": notes, "detail": "settings already up to date (no restart needed)"}
                 else:
-                    async with self._client(p) as ph:
+                    async with await self._client(p) as ph:
                         await ph.import_cfg(render_cfg(send))
                     res = {"ok": True, "host": p["host"], **r["info"], "changed": send, "backup": backup,
                            "notes": notes, "detail": "settings imported; the phone restarts to apply them (~40 s)"}
@@ -509,7 +688,9 @@ class PhoneManager:
                     raise PhoneError(f"{kind} must be one of: {', '.join(RESOURCE_KINDS[kind])}")
             else:
                 raise PhoneError(f"unsupported file kind {kind}")
-            async with self._client(p) as ph:
+            async with await self._client(p) as ph:
+                if not hasattr(ph, "upload_resource"):
+                    raise PhoneError("file uploads need an Android Yealink (T5x/T6x Android web UI)")
                 if kind == "apk":
                     await ph.install_apk(filename, blob)
                     detail = f"{filename} installed"

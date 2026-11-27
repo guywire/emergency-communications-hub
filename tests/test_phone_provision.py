@@ -146,3 +146,101 @@ def test_contacts_xml_groups_dedupes_and_escapes():
 def test_contacts_xml_caps_at_phone_limit():
     _, n = render_contacts_xml([("Big", [(f"p{i}", str(i)) for i in range(MAX_LOCAL_CONTACTS + 50)])])
     assert n == MAX_LOCAL_CONTACTS
+
+
+# ── Classic Yealink web UI (T4x, e.g. a T46S) ───────────────────────────────
+
+def test_menu_keys_with_a_bad_host_are_rewritten_to_echs_mesh_address():
+    # a hand-imported cfg left keys pointing at "102" (an extension, not a host)
+    cfg = parse_cfg(EXPORT + "linekey.2.type = 27\nlinekey.2.value = http://102:8766/yealink/K/menu.xml\n"
+                             "linekey.4.type = 27\nlinekey.4.value = http://102:8766/yealink/K/m17.xml\n")
+    want, _ = plan_settings(cfg, _books(), ECH, {**OPTS, "xml_key": "K", "link_host": "10.0.0.44"})
+    assert want["linekey.2.value"] == "http://10.0.0.44:8766/yealink/K/menu.xml"
+    assert want["linekey.4.value"] == "http://10.0.0.44:8766/yealink/K/m17.xml"
+    assert all(v.startswith("http://10.0.0.44:8766/") for k, v in want.items() if k.endswith(".url"))
+
+
+def test_mesh_phone_links_use_echs_mesh_address():
+    from ech.core.phone_provision import PhoneManager
+    m = PhoneManager({"pbx_phones": {"phones": [{"host": "10.5.1.2"}, {"host": "192.168.1.40"},
+                                                {"host": "10.5.1.3", "http_host": "ech.local"}]}}, ECH, ".")
+    assert [m._link_host(p) for p in m.phones] == ["10.0.0.44", None, "ech.local"]
+
+
+def test_generic_cfg_server_must_be_an_address():
+    from ech.core.phone_provision import valid_server
+    assert valid_server("10.13.53.44") and valid_server("ech-pbx.local.mesh")
+    assert not valid_server("102") and not valid_server("") and not valid_server("a b")
+
+
+def test_classic_login_export_and_import(monkeypatch):
+    import asyncio
+    import base64
+    import re
+    import httpx
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from ech.core import phone_provision as pp
+    # an RSA key the fake phone can decrypt with
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=1024).private_numbers()
+    N, E, D = priv.public_numbers.n, priv.public_numbers.e, priv.d
+    n_hex, e_hex = format(N, "x"), format(E, "x")
+
+    def rsa_dec(h):
+        m = pow(int(h, 16), D, N).to_bytes(128, "big")
+        return m[m.index(b"\0", 2) + 1:].decode()
+    seen = {}
+
+    def handler(req: httpx.Request):
+        q = str(req.url)
+        if "q=loginForm" in q:
+            return httpx.Response(200, headers={"set-cookie": "JSESSIONID=abc123; Path=/"},
+                                  text=f'g_rsa_e = "{e_hex}";\ng_rsa_n = "{n_hex}";')
+        if "q=login" in q:
+            f = dict(x.split("=", 1) for x in req.content.decode().split("&"))
+            from urllib.parse import unquote
+            k, iv = rsa_dec(unquote(f["rsakey"])), rsa_dec(unquote(f["rsaiv"]))
+            dec = Cipher(algorithms.AES(bytes.fromhex(k)), modes.CBC(bytes.fromhex(iv))).decryptor()
+            pt = dec.update(base64.b64decode(unquote(f["pwd"]))) + dec.finalize()
+            _, sid, pw = pt.rstrip(b"\0").decode().split(";", 2)
+            ok = sid == "abc123" and pw == "s3cret"
+            return httpx.Response(200, text='<div id="_RES_INFO_">{"authstatus":"%s"}</div>' % ("done" if ok else "error"))
+        if "p=status" in q:
+            return httpx.Response(200, text='g_phonetype = "T46S";\ng_strFirmware = "66.86.0.15"; 80:5E:C0:00:00:01')
+        if "exportcfgconfig" in q:
+            return httpx.Response(200, text="#!version:1.0.0.1\naccount.1.enable = 1\n")
+        if "type=localcfg" in q:
+            seen["maxlength"] = rsa_dec(re.search(r"maxlength=(\w+)", q).group(1))
+            seen["body"] = b"linekey.2.type = 27" in req.content
+            return httpx.Response(200, text='<div id="_RES_INFO_">{"result":true}</div>')
+        return httpx.Response(200, text="")
+    real = httpx.AsyncClient
+
+    def client(*a, **k):
+        k["transport"] = httpx.MockTransport(handler)
+        return real(*a, **k)
+    monkeypatch.setattr(pp.httpx, "AsyncClient", client)
+
+    async def run():
+        async with pp.YealinkClassicPhone("10.5.1.2", "admin", "s3cret") as ph:
+            assert ph.info == {"model": "SIP-T46S", "firmware": "66.86.0.15", "mac": "80:5E:C0:00:00:01"}
+            assert "account.1.enable" in await ph.export_cfg()
+            await ph.import_cfg("linekey.2.type = 27\n")
+        try:
+            async with pp.YealinkClassicPhone("10.5.1.2", "admin", "wrong"):
+                raise AssertionError("bad password accepted")
+        except pp.PhoneError as e:
+            assert "refused" in str(e)
+        assert await pp.detect_web("10.5.1.2") == "classic"
+    asyncio.run(run())
+    assert seen == {"maxlength": "abc123;5MB", "body": True}
+
+
+
+def test_classic_phonebooks_from_the_remote_phonebook_page():
+    from ech.core.phone_provision import parse_classic_phonebooks
+    page = ('var g_list = g_json.ParseJSON("{\\"0\\":{\\"name\\":\\"ECH\\",\\"url\\":\\"http:\/\/10.0.0.44:8766\/phonebook.xml\\"},'
+            '\\"1\\":{\\"name\\":\\"\\",\\"url\\":\\"\\"}}");\r')
+    assert parse_classic_phonebooks(page) == [{"id": "1", "name": "ECH", "url": "http://10.0.0.44:8766/phonebook.xml"},
+                                              {"id": "2", "name": "", "url": ""}]
+    assert parse_classic_phonebooks("<html>nothing</html>") == []
