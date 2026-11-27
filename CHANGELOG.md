@@ -8,6 +8,12 @@ notes) lives in `ECH_REQUIREMENTS_AND_PROGRESS.md`; `git log` has the
 complete commit history. This file is the user-facing summary, starting
 from v1.0.0-rc198 — earlier history predates this file.
 
+## v1.1.161 (2026-11-27)
+
+- Classic Yealinks: Push reads every line key from the phone's DSS Keys page (the cfg export leaves out
+  keys at their defaults, such as Line key 1), so ECH's keys never land on a phone line. A blank Line
+  key for an account that isn't enabled counts as free.
+
 ## v1.1.160 (2026-11-27)
 
 - Classic Yealinks: Check/Push read the remote phonebooks from the phone's Remote Phonebook page

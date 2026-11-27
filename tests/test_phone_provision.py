@@ -239,8 +239,33 @@ def test_classic_login_export_and_import(monkeypatch):
 
 def test_classic_phonebooks_from_the_remote_phonebook_page():
     from ech.core.phone_provision import parse_classic_phonebooks
-    page = ('var g_list = g_json.ParseJSON("{\\"0\\":{\\"name\\":\\"ECH\\",\\"url\\":\\"http:\/\/10.0.0.44:8766\/phonebook.xml\\"},'
+    page = ('var g_list = g_json.ParseJSON("{\\"0\\":{\\"name\\":\\"ECH\\",\\"url\\":\\"http:\\/\\/10.0.0.44:8766\\/phonebook.xml\\"},'
             '\\"1\\":{\\"name\\":\\"\\",\\"url\\":\\"\\"}}");\r')
     assert parse_classic_phonebooks(page) == [{"id": "1", "name": "ECH", "url": "http://10.0.0.44:8766/phonebook.xml"},
                                               {"id": "2", "name": "", "url": ""}]
     assert parse_classic_phonebooks("<html>nothing</html>") == []
+
+
+def _dss_page(items):
+    xml = '<?xml version="1.0"?>\n<dsskey>\n' + "".join(
+        f'\t<item index="{i}" type="{t}" id="{i}">\n\t\t<itemdata line="{ln}" value="{v}" extension="" label="{lb}" shortlabel="" />\n\t</item>\n'
+        for i, (t, ln, lb, v) in enumerate(items)) + "</dsskey>"
+    import json as _j
+    return "g_dsskeysrcdata = ParseXml(" + _j.dumps(xml) + ");"
+
+
+def test_classic_keys_never_take_a_default_line_key_of_an_enabled_account():
+    from ech.core.phone_provision import parse_classic_linekeys
+    # T46S as restored: key 1 = line 1 (not in the cfg export at all), 2 = ECH line (acct 4),
+    # 3 = AmateurWire line (acct 2), 4-9 features, 10-16 factory Line keys for accounts 10-16, 17+ N/A
+    items = [("15", 0, "AREDN 202", "0"), ("15", 3, "ECH 102", "0"), ("15", 1, "AmateurWire", "0"),
+             ("15", 2, "", "0"), ("14", 2, "Intercom", "101"), ("45", 0, "9000", ""), ("61", 0, "", ""),
+             ("3", 0, "", ""), ("66", 0, "", "")] + [("15", i, "", "0") for i in range(9, 16)] + [("0", 0, "", "")] * 11
+    keys = parse_classic_linekeys(_dss_page(items))
+    assert keys["linekey.1.type"] == "15" and keys["linekey.2.line"] == "4" and keys["linekey.27.type"] == "0"
+    cfg = {"account.1.enable": "1", "account.2.enable": "1", "account.4.enable": "1", "account.3.enable": "0",
+           "account.4.sip_server.1.address": "10.0.0.44", **keys}
+    want, notes = plan_settings(cfg, _books(), ECH, {**OPTS, "xml_key": "K"})
+    # key 4 is a blank Line key for disabled account 3: free; then the factory keys 10, 11
+    assert [k for k in want if k.endswith(".type")] == ["linekey.4.type", "linekey.10.type", "linekey.11.type"]
+    assert not any(k.startswith(("linekey.1.", "linekey.2.", "linekey.3.")) for k in want)

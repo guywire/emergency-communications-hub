@@ -187,8 +187,8 @@ def plan_settings(cfg: dict[str, str], phonebooks: list[dict], ech_hosts: set[st
             pages.append(("AllStar", "allstar.xml"))
         if opts.get("m17_key", True):
             pages.append(("M17", "m17.xml"))
-        used_keys = {int(m.group(1)) for k in cfg for m in [re.fullmatch(r"linekey\.(\d+)\.type", k)]
-                     if m and cfg[k] not in ("", "0")}
+        used_keys = {int(m.group(1)) for k in cfg for m in [re.fullmatch(r"linekey\.(\d+)\.(type|label|value)", k)]
+                     if m and not _free_key(cfg, int(m.group(1)))}
         taken: set[int] = set()
         for label, page in pages:
             url = f"{base}/yealink/{opts['xml_key']}/{page}"
@@ -511,6 +511,15 @@ class YealinkClassicPhone:
     async def account_status(self) -> dict:
         return {}
 
+    async def linekeys(self) -> dict[str, str]:
+        """Every line key as cfg keys (linekey.N.type/line/label/value). The cfg
+        export leaves out keys at their defaults, e.g. a Line key 1."""
+        r = await self._c.get("/servlet?m=mod_data&p=dsskey&model=0&q=load")
+        out = parse_classic_linekeys(r.text)
+        if not out:
+            raise PhoneError("could not read the phone's line keys")
+        return out
+
 
 def parse_classic_phonebooks(page: str) -> list[dict]:
     """[{"id", "name", "url"}] (ids from 1) from the classic Remote Phonebook
@@ -526,6 +535,40 @@ def parse_classic_phonebooks(page: str) -> list[dict]:
             return [{"id": str(int(k) + 1), "name": v.get("name") or "", "url": v.get("url") or ""}
                     for k, v in sorted(d.items(), key=lambda kv: int(kv[0]))]
     return []
+
+
+def parse_classic_linekeys(page: str) -> dict[str, str]:
+    """cfg-style linekey.N.* from the classic DSS Keys page (its
+    g_dsskeysrcdata XML; item index from 0, line from 0 where the cfg's is from 1)."""
+    m = re.search(r'g_dsskeysrcdata\s*=\s*ParseXml\(("(?:[^"\\]|\\.)*")\)', page or "")
+    if not m:
+        return {}
+    try:
+        xml = json.loads(m.group(1), strict=False)
+    except ValueError:
+        return {}
+    out: dict[str, str] = {}
+    for it in re.finditer(r'<item\s+index="(\d+)"\s+type="(\d+)"[^>]*>\s*<itemdata\s+([^>]*?)/?>', xml):
+        n = int(it.group(1)) + 1
+        d = dict(re.findall(r'(\w+)="([^"]*)"', it.group(3)))
+        out[f"linekey.{n}.type"] = it.group(2)
+        out[f"linekey.{n}.line"] = str(int(d.get("line") or 0) + 1)
+        out[f"linekey.{n}.label"] = d.get("label", "")
+        out[f"linekey.{n}.value"] = d.get("value", "")
+    return out
+
+
+def _free_key(cfg: dict[str, str], n: int) -> bool:
+    """A line key nothing uses: type N/A, or a blank Line key for an account
+    that isn't enabled (the factory default for the higher keys)."""
+    t = cfg.get(f"linekey.{n}.type", "")
+    label, value = cfg.get(f"linekey.{n}.label", ""), cfg.get(f"linekey.{n}.value", "")
+    if t in ("", "0"):
+        return t == "0" or not (label or value not in ("", "0"))
+    if t == "15":
+        acct = cfg.get(f"linekey.{n}.line", "")
+        return bool(acct) and not label and cfg.get(f"account.{acct}.enable") != "1"
+    return False
 
 
 async def detect_web(host: str) -> str:
@@ -603,6 +646,8 @@ class PhoneManager:
         async with await self._client(p) as ph:
             text = await ph.export_cfg("all")
             cfg = parse_cfg(text)
+            if hasattr(ph, "linekeys"):
+                cfg.update(await ph.linekeys())
             books = await ph.phonebooks()
             want, notes = plan_settings(cfg, books, self.ech_hosts, {**self.opts, "link_host": self._link_host(p)})
             changes = {k: v for k, v in want.items() if cfg.get(k, "") != v}
