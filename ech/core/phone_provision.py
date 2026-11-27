@@ -206,6 +206,25 @@ def plan_settings(cfg: dict[str, str], phonebooks: list[dict], ech_hosts: set[st
             want[f"linekey.{slot}.label"] = label
             notes.append(f"{label} {'menu' if page == 'menu.xml' else 'panel'} on line key {slot}")
 
+    # Intercom keys (type 14) to a local extension: dial ECH's intercom code
+    # (*80 + extension, which adds the auto-answer headers Asterisk would
+    # otherwise drop) on the ECH line.
+    code = str(opts.get("intercom_code", "*80") or "")
+    if code:
+        for k, v in list(cfg.items()):
+            m = re.fullmatch(r"linekey\.(\d+)\.type", k)
+            if not m or v != "14":
+                continue
+            n = m.group(1)
+            val = cfg.get(f"linekey.{n}.value", "")
+            ext = val[len(code):] if val.startswith(code) else val
+            if not re.fullmatch(r"1\d\d", ext):
+                continue
+            want[f"linekey.{n}.value"] = code + ext
+            if cfg.get(f"account.{cfg.get(f'linekey.{n}.line', '')}.enable") != "1":
+                want[f"linekey.{n}.line"] = str(accts[0][0])
+            notes.append(f"intercom key {n} -> {ext} (dials {code}{ext}, auto-answers)")
+
     if opts.get("show_browser", True):
         hidden = [a for a in (cfg.get("app.hide.icon") or "").split("/") if a]
         if "Browser" in hidden:

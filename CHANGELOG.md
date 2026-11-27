@@ -8,6 +8,13 @@ notes) lives in `ECH_REQUIREMENTS_AND_PROGRESS.md`; `git log` has the
 complete commit history. This file is the user-facing summary, starting
 from v1.0.0-rc198 — earlier history predates this file.
 
+## v1.1.162 (2026-11-27)
+
+- Intercom: dial *80 + a local extension (101-110) and that phone auto-answers on speaker (PBX dialplan
+  ech_intercom.conf; Asterisk drops the caller's own auto-answer header, so a plain Intercom key only rang).
+- Desk-phone Push points Intercom keys aimed at a local extension at *80<ext>, on the ECH line when the
+  key's own line isn't enabled (pbx_phones.intercom_code, "" turns this off).
+
 ## v1.1.161 (2026-11-27)
 
 - Classic Yealinks: Push reads every line key from the phone's DSS Keys page (the cfg export leaves out

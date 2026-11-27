@@ -269,3 +269,15 @@ def test_classic_keys_never_take_a_default_line_key_of_an_enabled_account():
     # key 4 is a blank Line key for disabled account 3: free; then the factory keys 10, 11
     assert [k for k in want if k.endswith(".type")] == ["linekey.4.type", "linekey.10.type", "linekey.11.type"]
     assert not any(k.startswith(("linekey.1.", "linekey.2.", "linekey.3.")) for k in want)
+
+
+def test_intercom_key_dials_echs_intercom_code_on_a_working_line():
+    cfg = parse_cfg(EXPORT + "linekey.5.type = 14\nlinekey.5.value = 101\nlinekey.5.line = 2\n"   # account 2: not enabled
+                             "linekey.6.type = 14\nlinekey.6.value = *80102\nlinekey.6.line = 3\n"
+                             "linekey.7.type = 14\nlinekey.7.value = 5551234\nlinekey.7.line = 1\n")
+    want, notes = plan_settings(cfg, _books(), ECH, OPTS)
+    assert want["linekey.5.value"] == "*80101" and want["linekey.5.line"] == "3"
+    assert want["linekey.6.value"] == "*80102" and "linekey.6.line" not in want      # already right
+    assert "linekey.7.value" not in want                                            # not a local extension
+    want, _ = plan_settings(cfg, _books(), ECH, {**OPTS, "intercom_code": ""})
+    assert "linekey.5.value" not in want
