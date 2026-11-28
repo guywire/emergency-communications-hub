@@ -8,6 +8,13 @@ notes) lives in `ECH_REQUIREMENTS_AND_PROGRESS.md`; `git log` has the
 complete commit history. This file is the user-facing summary, starting
 from v1.0.0-rc198 — earlier history predates this file.
 
+## v1.1.165 (2026-11-28)
+
+- Messages page on tablets: the page now fits the visible screen height
+  (dvh) instead of running under the browser's bottom bar, the message list
+  shrinks to make room, and the compose box is slimmer on short screens, so
+  the Send button is no longer cut off at the bottom.
+
 ## v1.1.164 (2026-11-28)
 
 - Messages page on tablets: the message column can now shrink, the right

@@ -65,7 +65,7 @@ html, body { height: 100%; overflow: hidden; background: var(--bg); color: var(-
   user-select: none;
 }
 body.sim-mode #sim-banner { display: block; }
-body.sim-mode #app { height: calc(100vh - 26px); margin-top: 26px; }
+body.sim-mode #app { height: calc(100vh - 26px); height: calc(100dvh - 26px); margin-top: 26px; }
 
 /* ── Layout ─────────────────────────────────────────── */
 #app {
@@ -76,6 +76,9 @@ body.sim-mode #app { height: calc(100vh - 26px); margin-top: 26px; }
      panel can never take more than 40% of the screen, whatever was saved. */
   grid-template-columns: var(--sidebar-w) minmax(0, 1fr) min(var(--right-w, 380px), 40vw);
   height: 100vh;
+  /* dvh = the height actually visible; on tablets 100vh runs under the
+     browser's bottom bar and hid the Send button */
+  height: 100dvh;
 }
 
 /* ── Header ─────────────────────────────────────────── */
@@ -300,6 +303,7 @@ body.sim-mode #app { height: calc(100vh - 26px); margin-top: 26px; }
 
 #messages {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 8px 0;
   scroll-behavior: smooth;
@@ -726,6 +730,12 @@ select.wl-field option { background: var(--bg2); color: var(--text); }
   #compose-adapters { flex-basis: 100%; }
   #compose-to { flex: 1 1 120px; min-width: 0; }
   #compose-bottom { flex-wrap: wrap; }
+}
+/* Short screens (landscape tablets): slimmer compose so the whole box,
+   Send included, fits above the browser/system bars. */
+@media (max-height: 820px) {
+  #compose { padding: 6px 10px; gap: 5px; }
+  #compose textarea { height: 44px; }
 }
 #char-counter {
   font-family: var(--mono);
