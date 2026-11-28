@@ -8,6 +8,17 @@ notes) lives in `ECH_REQUIREMENTS_AND_PROGRESS.md`; `git log` has the
 complete commit history. This file is the user-facing summary, starting
 from v1.0.0-rc198 — earlier history predates this file.
 
+## v1.1.164 (2026-11-28)
+
+- Messages page on tablets: the message column can now shrink, the right
+  panel is capped at 40% of the screen, and the compose row wraps, so
+  To / Priority / Send stay on screen.
+- The right-panel resize grip is mouse-only (hidden on touch screens), ends
+  cleanly if the browser cancels the drag, and a saved width that would
+  squash the message column is discarded on load.
+- "Broadcast all" now asks for confirmation and restores your previous
+  adapter selection afterwards, so the next Send doesn't go everywhere.
+
 ## v1.1.163 (2026-11-27)
 
 - Every connected desk phone gets an Intercom key to each other connected local phone (*80<ext>,

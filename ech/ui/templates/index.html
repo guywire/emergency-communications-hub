@@ -71,7 +71,10 @@ body.sim-mode #app { height: calc(100vh - 26px); margin-top: 26px; }
 #app {
   display: grid;
   grid-template-rows: var(--header-h) 26px 1fr;
-  grid-template-columns: var(--sidebar-w) 1fr var(--right-w, 380px);
+  /* minmax(0,1fr): the message column may shrink below its content's width
+     (plain 1fr can't, which pushed Send off screen on tablets); the right
+     panel can never take more than 40% of the screen, whatever was saved. */
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr) min(var(--right-w, 380px), 40vw);
   height: 100vh;
 }
 
@@ -250,6 +253,7 @@ body.sim-mode #app { height: calc(100vh - 26px); margin-top: 26px; }
 #main {
   grid-row: 3;
   grid-column: 2;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -713,6 +717,16 @@ select.wl-field option { background: var(--bg2); color: var(--text); }
   align-items: center;
   gap: 8px;
 }
+#send-btn { flex-shrink: 0; }
+/* Tablets (wider than the phone layout): narrower side columns, and the
+   compose row wraps so To / Priority / Send always stay on screen. */
+@media (min-width: 769px) and (max-width: 1180px) {
+  :root { --sidebar-w: 180px; }
+  #compose-top { flex-wrap: wrap; }
+  #compose-adapters { flex-basis: 100%; }
+  #compose-to { flex: 1 1 120px; min-width: 0; }
+  #compose-bottom { flex-wrap: wrap; }
+}
 #char-counter {
   font-family: var(--mono);
   font-size: 10px;
@@ -762,10 +776,11 @@ select.wl-field option { background: var(--bg2); color: var(--text); }
   position: relative;
 }
 /* drag handle on the panel's left edge (desktop) */
-@media (max-width: 900px) { .rp-grip { display: none; } }
 .rp-grip { position: absolute; left: -3px; top: 0; bottom: 0; width: 7px; cursor: col-resize; z-index: 5; }
 .rp-grip:hover, body.rp-resizing .rp-grip { background: color-mix(in srgb, var(--blue) 35%, transparent); }
 body.rp-resizing { user-select: none; cursor: col-resize; }
+/* mouse-only: on touch screens a stray swipe grabbed it and squashed the page */
+@media (max-width: 900px), (pointer: coarse) { .rp-grip { display: none; } }
 .panel-tabs {
   display: flex;
   flex-wrap: wrap;
@@ -3046,11 +3061,19 @@ function sendEmergencyTemplate() {
 async function broadcastAll() {
   const body = document.getElementById('compose-body').value.trim();
   if (!body) { toast('Enter message before broadcast', 'err'); return; }
-  document.querySelectorAll('.adapter-toggle').forEach(el => {
-    const m = adapterMeta(el.dataset.adapter);
-    if (!m.voice && !m.rxOnly) el.classList.add('on');
-  });
-  await sendMessage();
+  const toggles = [...document.querySelectorAll('.adapter-toggle')];
+  const targets = toggles.filter(el => { const m = adapterMeta(el.dataset.adapter); return !m.voice && !m.rxOnly; });
+  if (!targets.length) { toast('No adapters to broadcast on', 'err'); return; }
+  if (!confirm(`Broadcast this message on ALL ${targets.length} adapters?\n\n${body.slice(0, 120)}`)) return;
+  // Turn every adapter on just for this send, then put the operator's own
+  // selection back — so the next ordinary Send doesn't go everywhere too.
+  const before = toggles.filter(el => el.classList.contains('on'));
+  targets.forEach(el => el.classList.add('on'));
+  try { await sendMessage(); }
+  finally {
+    toggles.forEach(el => el.classList.toggle('on', before.includes(el)));
+    if (typeof updateSendBtn === 'function') updateSendBtn();
+  }
 }
 
 // Node role/type helpers — repeater-class nodes route packets but have no
@@ -3378,7 +3401,11 @@ function _olResetOrder(tab) {
   const root = document.documentElement;
   try {
     const w = parseInt(localStorage.getItem('ech-right-w') || '', 10);
-    if (w >= 260 && w <= 900) root.style.setProperty('--right-w', w + 'px');
+    // Touch screens get the default width; a saved width that would leave
+    // the message column under 420px is dropped instead of restored.
+    const touch = window.matchMedia && matchMedia('(pointer: coarse)').matches;
+    if (!touch && w >= 260 && w <= 900 && w <= window.innerWidth - 420) root.style.setProperty('--right-w', w + 'px');
+    else if (w) localStorage.removeItem('ech-right-w');
   } catch (e) {}
   document.addEventListener('DOMContentLoaded', () => {
     const panel = document.getElementById('right-panel');
@@ -3395,14 +3422,17 @@ function _olResetOrder(tab) {
     const up = () => {
       document.removeEventListener('pointermove', move);
       document.removeEventListener('pointerup', up);
+      document.removeEventListener('pointercancel', up);
       document.body.classList.remove('rp-resizing');
       try { localStorage.setItem('ech-right-w', String(parseInt(getComputedStyle(root).getPropertyValue('--right-w'), 10))); } catch (e) {}
     };
     grip.addEventListener('pointerdown', e => {
+      if (e.pointerType !== 'mouse') return;
       startX = e.clientX; startW = panel.getBoundingClientRect().width;
       document.body.classList.add('rp-resizing');
       document.addEventListener('pointermove', move);
       document.addEventListener('pointerup', up);
+      document.addEventListener('pointercancel', up);
       e.preventDefault();
     });
     grip.addEventListener('dblclick', () => {
